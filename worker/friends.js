@@ -27,10 +27,14 @@ const SQUAD_IDLE = 6 * HOUR;      // a squad nobody played in for 6 h is closed
 const MATCHES_KEPT = 72 * HOUR;   // matches kept for "last match" and the squad session
 const MATES_KEPT = 48 * HOUR;     // teammates suggested as friends for 2 days
 const PLAYING_STALE = 3 * 60e3;   // "in a match" only while the app keeps saying so
-// Durable Objects bill (and cap) the rows written: an app syncing with nothing new writes nothing, except "seen" from
-// time to time (fresh enough for "in a match" while playing, for the session and "seen 5 min ago" otherwise).
+// Durable Objects bill (and cap: 100,000 a day on the free plan) the rows written: an app syncing with nothing new
+// writes nothing. While its live socket is open the player is online: "seen" is now and "in a match" needs no fresh
+// "seen", so it is only written when the socket closes (and every 6 h in case a close is missed). Without a socket
+// (old app, blocked WebSocket) "seen" is written from time to time: fresh enough for "in a match" while playing, for
+// the session and "seen 5 min ago" otherwise. (Every app open all day rewriting "seen" every 10 min hit the cap.)
 const SEEN_PLAYING = 60e3;
 const SEEN_IDLE = 10 * 60e3;
+const SEEN_ONLINE = 6 * HOUR;
 const SQUAD_TOUCH = 5 * 60e3;     // a squad's "touched" is moved forward at most every 5 min (closed after 6 h idle)
 const CLEANUP_EVERY = 60e3;
 const MAX_FRIENDS = 100;
@@ -259,6 +263,22 @@ export class FriendsHub extends DurableObject {
 
   webSocketClose(ws, code) {
     try { ws.close(code === 1005 ? 1000 : code, 'bye'); } catch { /* closed */ }
+    this.wentAway(ws);
+  }
+
+  webSocketError(ws) {
+    this.wentAway(ws);
+  }
+
+  // A socket closed: "seen" is stored now (it was not while the player was online).
+  wentAway(ws) {
+    const [id] = this.ctx.getTags(ws);
+    if (id && EPIC_ID.test(id)) this.sql.exec('UPDATE players SET seen = ? WHERE id = ?', Date.now(), id);
+  }
+
+  // The app of this player has its live socket open.
+  online(id) {
+    return this.ctx.getWebSockets(id).length > 0;
   }
 
   // Players whose view changed during this request (rung once it is done, except the player who asked).
@@ -327,7 +347,8 @@ export class FriendsHub extends DurableObject {
     if (skin && skin !== before?.skin) { sets.push('skin = ?'); args.push(skin); }
     if (summary && summary !== before?.summary) { sets.push('summary = ?'); args.push(summary); }
     if (playing !== before?.playing) { sets.push('playing = ?'); args.push(playing); }
-    if (sets.length || !before || now - before.seen > (playing ? SEEN_PLAYING : SEEN_IDLE)) { sets.push('seen = ?'); args.push(now); }
+    const every = this.online(me) ? SEEN_ONLINE : playing ? SEEN_PLAYING : SEEN_IDLE;
+    if (sets.length || !before || now - before.seen > every) { sets.push('seen = ?'); args.push(now); }
     if (sets.length) this.sql.exec(`UPDATE players SET ${sets.join(', ')} WHERE id = ?`, ...args, me);
 
     // An app sends its matches of the last days again when it restarts: only new or changed ones are written.
@@ -517,7 +538,9 @@ export class FriendsHub extends DurableObject {
     let summary = null;
     try { summary = p.summary ? JSON.parse(p.summary) : null; } catch { /* old or broken: none */ }
     const now = Date.now();
-    return { id: p.id, name: p.name, skin: p.skin, verified: !!p.verified, playing: !!p.playing && now - p.seen < PLAYING_STALE, seen: p.seen, summary };
+    const online = this.online(id);
+    return { id: p.id, name: p.name, skin: p.skin, verified: !!p.verified, playing: !!p.playing && (online || now - p.seen < PLAYING_STALE),
+      seen: online ? now : p.seen, summary };
   }
 
   lastMatch(id, since = 0) {
