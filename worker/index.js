@@ -68,8 +68,10 @@ export default {
     if (url.pathname.startsWith('/api/friends/')) {
       try {
         return await friends(request, env);
-      } catch {
-        return reply(502, { error: 'unavailable' });
+      } catch (e) {
+        // why (e.g. the Durable Objects daily cap), without any data of the request
+        return new Response(JSON.stringify({ error: 'unavailable', why: String(e?.message || e).slice(0, 160) }),
+          { status: 502, headers: { ...JSON_HEADERS, 'cache-control': 'no-store' } });
       }
     }
     if (url.pathname.startsWith('/api/skin/') && request.method === 'GET') return skin(url, ctx, env, request.headers.get('cf-connecting-ip') || '?');
