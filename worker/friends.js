@@ -139,7 +139,11 @@ export class FriendsHub extends DurableObject {
     this.touched = new Set();
     // A ping from the app is answered without waking the hub (keeps the connection alive for free).
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
-    this.sql.exec(`
+    // The schema is only created when something is missing: over the daily cap of rows written even a CREATE ... IF NOT
+    // EXISTS can fail, and the hub must still answer (friends, squads) with what it has.
+    const have = new Set(this.rows("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')").map((r) => r.name));
+    const schema = ['players', 'players_name', 'friends', 'friends_b', 'matches', 'matches_ended', 'mates', 'squads', 'members', 'members_squad', 'invites'];
+    if (!schema.every((n) => have.has(n))) this.sql.exec(`
       CREATE TABLE IF NOT EXISTS players (id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, name TEXT NOT NULL, name_lc TEXT NOT NULL,
         skin TEXT, summary TEXT, playing INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL, created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS players_name ON players(name_lc);
@@ -212,7 +216,15 @@ export class FriendsHub extends DurableObject {
       if (op === 'friend/add' && typeof body.target !== 'string') this.limit('lookup', me);
       this.cleanup();
       switch (op) {
-        case 'sync': await this.sync(me, body); break;
+        case 'sync':
+          // A sync that cannot write (over the daily cap) still returns the friends and the squad.
+          try {
+            await this.sync(me, body);
+          } catch (e) {
+            if (e instanceof Fail) throw e;
+            this.failed(e);
+          }
+          break;
         case 'friend/add': await this.addFriend(me, body); break;
         case 'friend/answer': await this.answerFriend(me, body); break;
         case 'friend/remove': await this.removeFriend(me, body); break;
@@ -226,8 +238,15 @@ export class FriendsHub extends DurableObject {
       return reply(200, this.state(me));
     } catch (e) {
       if (e instanceof Fail) return reply(e.status, { error: e.code });
+      this.failed(e);
       throw e;
     }
+  }
+
+  // Errors are counted in the stats (the message only: never a player's data).
+  failed(e) {
+    this.writes.errors = (this.writes.errors || 0) + 1;
+    this.writes.error = String(e?.message || e).slice(0, 200);
   }
 
   // The Epic id and its key. The first sync of an unknown id registers it (with a name).
@@ -354,7 +373,7 @@ export class FriendsHub extends DurableObject {
     return {
       since: this.writes.since, hours: Math.round((now - this.writes.since) / 36e3) / 100,
       written: this.writes.total, perHour: Math.round(this.writes.total / Math.max(1 / 60, (now - this.writes.since) / HOUR)),
-      by: this.writes.by, online: this.ctx.getWebSockets().length, ...counts, bytes: this.ctx.storage.sql.databaseSize,
+      by: this.writes.by, errors: this.writes.errors || 0, error: this.writes.error || null, online: this.ctx.getWebSockets().length, ...counts, bytes: this.ctx.storage.sql.databaseSize,
     };
   }
 
