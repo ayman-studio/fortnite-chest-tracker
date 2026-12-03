@@ -119,7 +119,22 @@ class Fail extends Error {
 export class FriendsHub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.sql = ctx.storage.sql;
+    // Rows written per kind since this instance started (GET /api/friends/stats): the free plan caps them at 100,000 a day.
+    this.writes = { since: Date.now(), total: 0, by: {} };
+    this.kind = 'init';
+    const sql = ctx.storage.sql;
+    this.sql = {
+      exec: (query, ...args) => {
+        const cursor = sql.exec(query, ...args);
+        const rows = cursor.toArray();
+        const n = cursor.rowsWritten;
+        if (n > 0) {
+          this.writes.total += n;
+          this.writes.by[this.kind] = (this.writes.by[this.kind] || 0) + n;
+        }
+        return { toArray: () => rows, rowsWritten: n };
+      },
+    };
     this.hits = new Map();
     this.touched = new Set();
     // A ping from the app is answered without waking the hub (keeps the connection alive for free).
@@ -172,6 +187,8 @@ export class FriendsHub extends DurableObject {
   async fetch(request) {
     const op = new URL(request.url).pathname.replace(/^\/api\/friends\//, '');
     const ip = request.headers.get('x-fct-ip') || '?';
+    this.kind = op;
+    if (op === 'stats') return reply(200, this.stats());
     if (op === 'live') {
       try {
         this.limit('live', ip);
@@ -272,6 +289,7 @@ export class FriendsHub extends DurableObject {
 
   // A socket closed: "seen" is stored now (it was not while the player was online).
   wentAway(ws) {
+    this.kind = 'close';
     const [id] = this.ctx.getTags(ws);
     if (id && EPIC_ID.test(id)) this.sql.exec('UPDATE players SET seen = ? WHERE id = ?', Date.now(), id);
   }
@@ -312,10 +330,32 @@ export class FriendsHub extends DurableObject {
     const now = Date.now();
     if (now - (this.cleaned || 0) < CLEANUP_EVERY) return;
     this.cleaned = now;
+    const kind = this.kind;
+    this.kind = 'cleanup';
     this.sql.exec('DELETE FROM matches WHERE ended < ?', now - MATCHES_KEPT);
     this.sql.exec('DELETE FROM mates WHERE seen < ?', now - MATES_KEPT);
     const idle = this.rows('SELECT id FROM squads WHERE touched < ?', now - SQUAD_IDLE);
     for (const s of idle) this.dropSquad(s.id);
+    this.kind = kind;
+  }
+
+  // Counts only, nothing about any player. The table counts read every row (rows read are capped too): once a minute.
+  stats() {
+    const now = Date.now();
+    if (!this.counts || now - this.counts.at > 60e3) {
+      const count = (q) => this.one(q).n;
+      this.counts = {
+        at: now, players: count('SELECT COUNT(*) AS n FROM players'), active: count(`SELECT COUNT(*) AS n FROM players WHERE seen > ${now - 24 * HOUR}`),
+        matches: count('SELECT COUNT(*) AS n FROM matches'), mates: count('SELECT COUNT(*) AS n FROM mates'),
+        friends: count('SELECT COUNT(*) AS n FROM friends'), squads: count('SELECT COUNT(*) AS n FROM squads'),
+      };
+    }
+    const { at, ...counts } = this.counts;
+    return {
+      since: this.writes.since, hours: Math.round((now - this.writes.since) / 36e3) / 100,
+      written: this.writes.total, perHour: Math.round(this.writes.total / Math.max(1 / 60, (now - this.writes.since) / HOUR)),
+      by: this.writes.by, online: this.ctx.getWebSockets().length, ...counts, bytes: this.ctx.storage.sql.databaseSize,
+    };
   }
 
   dropSquad(squad) {
@@ -336,20 +376,21 @@ export class FriendsHub extends DurableObject {
       if (summary.length > 8000) summary = null;
     }
     const before = this.one('SELECT name, skin, summary, playing, verified, seen FROM players WHERE id = ?', me);
-    // A verified name only changes through Fortnite; another name sent is checked again (a real rename, or not)
-    const renamed = name && before && name.toLowerCase() !== before.name.toLowerCase();
+    const newName = await this.nameFor(me, name, before);
     // Only what changed is written (a sync every 10-60 s per app would otherwise rewrite the row and its name index)
     const playing = body.playing === true ? 1 : 0;
     const skin = skinOf(body.skin);
     const sets = [];
     const args = [];
-    if (name && name !== before?.name) { sets.push('name = ?', 'name_lc = ?'); args.push(name, name.toLowerCase()); }
+    if (newName) { sets.push('name = ?', 'name_lc = ?', 'verified = ?'); args.push(newName.name, newName.name.toLowerCase(), newName.verified); }
     if (skin && skin !== before?.skin) { sets.push('skin = ?'); args.push(skin); }
     if (summary && summary !== before?.summary) { sets.push('summary = ?'); args.push(summary); }
     if (playing !== before?.playing) { sets.push('playing = ?'); args.push(playing); }
     const every = this.online(me) ? SEEN_ONLINE : playing ? SEEN_PLAYING : SEEN_IDLE;
     if (sets.length || !before || now - before.seen > every) { sets.push('seen = ?'); args.push(now); }
+    this.kind = 'sync';
     if (sets.length) this.sql.exec(`UPDATE players SET ${sets.join(', ')} WHERE id = ?`, ...args, me);
+    this.kind = 'sync/matches';
 
     // An app sends its matches of the last days again when it restarts: only new or changed ones are written.
     const matches = Array.isArray(body.matches) ? body.matches.slice(-30) : [];
@@ -367,6 +408,7 @@ export class FriendsHub extends DurableObject {
       if (written.rowsWritten > 0) changed++;
       // Teammates are kept only when they have the app (suggested as friends), never the others.
       const mates = Array.isArray(m.mates) ? m.mates.slice(0, 8) : [];
+      this.kind = 'sync/mates';
       for (const mate of mates) {
         const mid = typeof mate === 'string' ? mate.toLowerCase() : '';
         if (EPIC_ID.test(mid) && mid !== me && this.one('SELECT 1 AS x FROM players WHERE id = ?', mid)) {
@@ -375,19 +417,31 @@ export class FriendsHub extends DurableObject {
         }
       }
     }
+    this.kind = 'sync/squad';
     const membership = this.one('SELECT squad FROM members WHERE id = ?', me);
     if (membership && (changed || playing)) {
       this.sql.exec('UPDATE squads SET touched = ? WHERE id = ? AND touched < ?', now, membership.squad, now - SQUAD_TOUCH);
     }
+    this.kind = 'sync';
     // Friends only hear about what they see: a new match, "in a match", the summary, the name or the outfit.
-    if (renamed) {
-      this.sql.exec('UPDATE players SET verified = 0 WHERE id = ?', me); // until Fortnite confirms the new name
-      await this.checkName(me);
-    }
     const after = this.one('SELECT name, skin, summary, playing FROM players WHERE id = ?', me);
     if (changed || !before || before.name !== after.name || before.skin !== after.skin || before.summary !== after.summary || before.playing !== after.playing) {
       this.touch(this.watchers(me));
     }
+  }
+
+  // The name to store when the app sends another one, or null to keep it. The app sends the name of its replays, which
+  // can differ from the Epic name (an old name after a rename): a verified name only changes through Fortnite. (Storing
+  // the app's name and then the verified one again rewrote the row and its index at every sync of those players.)
+  async nameFor(me, sent, before) {
+    if (!sent || !before || sent === before.name) return null;
+    if (sent.toLowerCase() === before.name.toLowerCase()) return before.verified ? null : { name: sent, verified: 0 };
+    const acc = await fortniteAccount(this.env, 'id', me);
+    if (acc.status === 'found' && acc.id === me && acc.name) {
+      return acc.name === before.name && before.verified ? null : { name: acc.name, verified: 1 };
+    }
+    if (acc.status === 'private' || acc.status === 'none') return { name: sent, verified: 0 };
+    return before.verified ? null : { name: sent, verified: 0 }; // Fortnite unreachable: a verified name stays
   }
 
   async target(body, me) {
@@ -598,8 +652,10 @@ const reply = (status, body) => new Response(JSON.stringify(body), { status, hea
 
 /** /api/friends/* (POST, JSON) → the single hub. */
 export async function friends(request, env) {
-  const live = new URL(request.url).pathname === '/api/friends/live';
-  if (live ? request.method !== 'GET' : request.method !== 'POST') return reply(405, { error: 'method' });
+  const path = new URL(request.url).pathname;
+  const live = path === '/api/friends/live';
+  const stats = path === '/api/friends/stats';
+  if (live || stats ? request.method !== 'GET' : request.method !== 'POST') return reply(405, { error: 'method' });
   if (!env.HUB) return reply(503, { error: 'not_configured' });
   const ip = request.headers.get('cf-connecting-ip') || '?';
   if (env.LIMIT_FRIENDS && !(await env.LIMIT_FRIENDS.limit({ key: ip })).success) return reply(429, { error: 'busy' });
@@ -607,6 +663,7 @@ export async function friends(request, env) {
   headers.set('x-fct-ip', ip);
   const hub = env.HUB.get(env.HUB.idFromName('hub'));
   if (live) return hub.fetch(new Request(request, { headers }));
+  if (stats) return hub.fetch(new Request(request.url, { headers }));
   const body = await readCapped(request, 64 * 1024);
   if (body == null) return reply(413, { error: 'too_big' });
   headers.delete('content-length');
